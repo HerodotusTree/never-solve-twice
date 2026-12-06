@@ -1,0 +1,343 @@
+"""The loop: solve, store, recall, verify, measure -- one encounter.
+
+An encounter is one failure presented once, in one of three modes:
+
+- "first":    recall is attempted and expected to miss; the solver works,
+              and the fix is stored to Meko memory.
+- "baseline": recall is disabled by design (the control); the solver works
+              again at full price. Nothing is stored.
+- "recall":   memory is searched. A hit is verified precondition by
+              precondition against the current state before anything is
+              applied; a pass applies and promotes, a miss or a failed
+              verification falls back to the solver and files the gap.
+
+Routing discipline (the slice record's routing law, applied on every
+call): the project datapack id is passed explicitly wherever an operation
+accepts one, the build agent id is constant, one conversation is created
+per encounter and threaded through every call, and each step is logged
+into that conversation.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+from datetime import datetime, timezone
+
+from .meko.base import MekoError
+from .solver import DeterministicSolver
+from .tokens import estimate_exchange
+from .verify import verify_fix
+
+PROJECT_DATAPACK_ID = "bbf2a59e-73fd-411f-8bc4-0d8dab379402"
+BUILD_AGENT_ID = "never_solve_twice"
+STORE_MARKER = "NSTW-PAYLOAD "
+
+
+def build_memory_text(payload: dict) -> str:
+    """A stored fix: one human line, then the structured payload."""
+    fix = payload["fix"]
+    headline = (
+        f"Failure fix: {payload['title']}. Signature: {payload['signature']}. "
+        f"Fix: {fix['summary']}"
+    )
+    return headline + "\n\n" + STORE_MARKER + json.dumps(payload, sort_keys=True)
+
+
+def parse_memory_text(text: str):
+    """Recover the structured payload from a stored memory, or None."""
+    index = text.find(STORE_MARKER)
+    if index < 0:
+        return None
+    try:
+        payload, _ = json.JSONDecoder().raw_decode(text[index + len(STORE_MARKER):])
+    except json.JSONDecodeError:
+        return None
+    if isinstance(payload, dict) and payload.get("kind") == "failure_fix":
+        return payload
+    return None
+
+
+def _digest(state: dict) -> str:
+    canonical = json.dumps(state, sort_keys=True)
+    return hashlib.sha256(canonical.encode()).hexdigest()[:16]
+
+
+class Loop:
+    def __init__(self, transport, solver: DeterministicSolver):
+        self.transport = transport
+        self.solver = solver
+        self._calls = []
+
+    # -- Meko plumbing ----------------------------------------------------
+
+    def _call(self, tool: str, arguments: dict) -> dict:
+        self._calls.append(tool)
+        return self.transport.call(tool, arguments)
+
+    def _create_conversation(self, title: str) -> str:
+        payload = self._call(
+            "conversation_create",
+            {
+                "agent_id": BUILD_AGENT_ID,
+                "title": title,
+                "datapack_id": PROJECT_DATAPACK_ID,
+            },
+        )
+        conversation_id = payload.get("id")
+        if not conversation_id:
+            raise MekoError(f"conversation_create returned no id: {payload}")
+        return conversation_id
+
+    def _log(self, conversation_id: str, step: str, output: str):
+        self._call(
+            "conversation_add_message",
+            {
+                "conversation_id": conversation_id,
+                "agent_id": BUILD_AGENT_ID,
+                "datapack_id": PROJECT_DATAPACK_ID,
+                "input": step,
+                "output": output,
+            },
+        )
+
+    def _recall(self, conversation_id: str, fixture):
+        """Search memory for this fixture's fix. Returns a hit dict or None."""
+        payload = self._call(
+            "memory_search",
+            {
+                "query": fixture.log_excerpt,
+                "conversation_id": conversation_id,
+                "agent_id": BUILD_AGENT_ID,
+                "datapack_id": PROJECT_DATAPACK_ID,
+            },
+        )
+        results = payload.get("results", [])
+        for result in results:
+            stored = parse_memory_text(str(result.get("memory", "")))
+            if stored and stored.get("fixture_id") == fixture.id:
+                return {
+                    "memory_id": result.get("id"),
+                    "score": result.get("score"),
+                    "payload": stored,
+                    "candidates_seen": len(results),
+                }
+        return None
+
+    def _store(self, conversation_id: str, fixture) -> str:
+        payload = self._call(
+            "memory_add",
+            {
+                "text": build_memory_text(fixture.as_stored_payload()),
+                "conversation_id": conversation_id,
+                "agent_id": BUILD_AGENT_ID,
+                "datapack_id": PROJECT_DATAPACK_ID,
+            },
+        )
+        results = payload.get("results", [])
+        if not results or not results[0].get("id"):
+            raise MekoError(f"memory_add returned no memory id: {payload}")
+        return results[0]["id"]
+
+    def _promote(self, conversation_id: str, memory_id: str) -> dict:
+        return self._call(
+            "memory_promote",
+            {
+                "conversation_id": conversation_id,
+                "agent_id": BUILD_AGENT_ID,
+                "memory_ids": [memory_id],
+                "datapack_id": PROJECT_DATAPACK_ID,
+            },
+        )
+
+    # -- the encounter ------------------------------------------------------
+
+    def run_encounter(self, fixture, mode: str, run_id: str) -> dict:
+        if mode not in ("first", "baseline", "recall"):
+            raise ValueError(f"unknown mode {mode!r}")
+        started = time.perf_counter()
+        self._calls = []
+        record = {
+            "run_id": run_id,
+            "fixture_id": fixture.id,
+            "mode": mode,
+            "path": None,
+            "solver": self.solver.description,
+            "started_at": datetime.now(timezone.utc).isoformat(),
+            "conversation_id": None,
+            "memory_id_stored": None,
+            "memory_id_recalled": None,
+            "recall_score": None,
+            "verify": None,
+            "promote": None,
+            "gaps": [],
+            "notes": [],
+            "errors": [],
+            "state_before_digest": _digest(fixture.state),
+            "state_after_digest": None,
+            "meko_calls": [],
+        }
+        prompt_texts = [fixture.failure_text()]
+        response_texts = []
+        try:
+            conversation_id = self._create_conversation(
+                f"nstw {run_id}: {fixture.title}"
+            )
+            record["conversation_id"] = conversation_id
+            self._log(
+                conversation_id,
+                f"encounter ({mode}): {fixture.id}",
+                f"failure presented: {fixture.signature}",
+            )
+            if mode == "baseline":
+                self._solve_path(record, fixture, conversation_id, response_texts)
+                record["path"] = "solve-baseline"
+            else:
+                hit = self._recall(conversation_id, fixture)
+                if hit is None:
+                    self._log(
+                        conversation_id,
+                        "recall: miss",
+                        "no stored fix for this signature; solving",
+                    )
+                    if mode == "recall":
+                        record["gaps"].append(
+                            {
+                                "type": "recall_miss",
+                                "detail": "recall mode found no stored fix for "
+                                f"{fixture.id}; fell back to the solver",
+                            }
+                        )
+                    self._solve_path(
+                        record,
+                        fixture,
+                        conversation_id,
+                        response_texts,
+                        store=(mode == "first"),
+                    )
+                    record["path"] = (
+                        "solve-store" if mode == "first" else "recall-miss-solve"
+                    )
+                else:
+                    record["memory_id_recalled"] = hit["memory_id"]
+                    record["recall_score"] = hit["score"]
+                    prompt_texts.append(
+                        build_memory_text(hit["payload"])
+                    )
+                    self._log(
+                        conversation_id,
+                        "recall: hit",
+                        f"memory {hit['memory_id']} at score {hit['score']}; "
+                        "verifying before any application",
+                    )
+                    self._verify_path(
+                        record, fixture, conversation_id, hit, response_texts
+                    )
+            tokens = estimate_exchange(prompt_texts, response_texts)
+            record["tokens"] = tokens
+            self._call(
+                "track_token_usage",
+                {
+                    "conversation_id": conversation_id,
+                    "name": f"nstw-{mode}-estimated",
+                    "input_tokens": tokens["input_tokens"],
+                    "output_tokens": tokens["output_tokens"],
+                },
+            )
+            self._log(
+                conversation_id,
+                "measure",
+                f"path {record['path']}; tokens (estimated) "
+                f"in {tokens['input_tokens']} out {tokens['output_tokens']}",
+            )
+        except MekoError as error:
+            record["errors"].append(str(error))
+            if record["path"] is None:
+                record["path"] = "error"
+        record["meko_calls"] = list(self._calls)
+        record["wall_clock_seconds"] = round(time.perf_counter() - started, 3)
+        return record
+
+    # -- paths ---------------------------------------------------------------
+
+    def _solve_path(self, record, fixture, conversation_id, response_texts, store=False):
+        solution = self.solver.solve(fixture.failure_text(), fixture.state)
+        if solution is None:
+            record["errors"].append(
+                f"solver returned no solution for {fixture.id}"
+            )
+            record["notes"].append("failure left unsolved by the deterministic solver")
+            self._log(conversation_id, "solve: no solution", "solver derived no fix")
+            return
+        response_texts.append(solution.work_text)
+        response_texts.append(solution.fix["summary"])
+        record["state_after_digest"] = _digest(solution.fix["resulting_state"])
+        self._log(
+            conversation_id,
+            "solve: derived",
+            f"{solution.fixture_id}: {solution.fix['summary']}",
+        )
+        if store:
+            memory_id = self._store(conversation_id, fixture)
+            record["memory_id_stored"] = memory_id
+            self._log(
+                conversation_id,
+                "store",
+                f"fix filed to memory as {memory_id} with its preconditions",
+            )
+
+    def _verify_path(self, record, fixture, conversation_id, hit, response_texts):
+        stored = hit["payload"]
+        verification = verify_fix(stored, fixture.failure_text(), fixture.state)
+        record["verify"] = verification.as_dict()
+        transcript = [f"signature_ok: {verification.signature_ok}"]
+        transcript.extend(
+            f"precondition {check.precondition.get('kind')} "
+            f"[{'ok' if check.ok else 'MISS'}] {check.detail}"
+            for check in verification.checks
+        )
+        response_texts.append("\n".join(transcript))
+        self._log(
+            conversation_id,
+            "verify",
+            "\n".join(transcript),
+        )
+        if verification.passed:
+            record["state_after_digest"] = _digest(stored["fix"]["resulting_state"])
+            response_texts.append(stored["fix"]["summary"])
+            self._log(
+                conversation_id,
+                "apply",
+                f"all preconditions hold; fix applied: {stored['fix']['summary']}",
+            )
+            promote = self._promote(conversation_id, hit["memory_id"])
+            record["promote"] = promote
+            if hit["memory_id"] in promote.get("not_found_ids", []):
+                record["notes"].append(
+                    "promotion reported the memory under not_found_ids; "
+                    f"promote result filed verbatim: {promote}"
+                )
+            self._log(
+                conversation_id,
+                "promote",
+                f"promotion result: {json.dumps(promote, sort_keys=True)}",
+            )
+            record["path"] = "recall-verify-apply"
+        else:
+            record["gaps"].append(
+                {
+                    "type": "stale_memory",
+                    "memory_id": hit["memory_id"],
+                    "misses": verification.misses,
+                    "detail": "recalled fix failed verification and was not "
+                    "applied; fell back to the solver",
+                }
+            )
+            self._log(
+                conversation_id,
+                "verify: FAILED",
+                "misses: " + "; ".join(verification.misses),
+            )
+            self._solve_path(record, fixture, conversation_id, response_texts)
+            record["path"] = "recall-verify-fail-solve"

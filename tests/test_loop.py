@@ -1,0 +1,176 @@
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from never_solve_twice.fixtures import load_fixture_set
+from never_solve_twice.loop import BUILD_AGENT_ID, PROJECT_DATAPACK_ID, Loop
+from never_solve_twice.meko.base import MekoToolError
+from never_solve_twice.solver import DeterministicSolver
+
+FIXTURE_DIR = Path(__file__).resolve().parents[1] / "fixtures"
+
+
+class FakeTransport:
+    """In-memory stand-in with the Meko semantics the loop depends on.
+
+    State is scoped by (datapack_id, agent_id); a call without a
+    datapack_id routes to the default pack, silently, as the real server
+    does. Promotion resolves ids inside one pack only.
+    """
+
+    DEFAULT_PACK = "default-pack"
+
+    def __init__(self):
+        self.calls = []
+        self.memories = {}  # (pack, agent) -> {id: text}
+        self.promoted = set()
+        self._seq = 0
+
+    def _next(self, prefix):
+        self._seq += 1
+        return f"{prefix}-{self._seq}"
+
+    def call(self, tool, arguments):
+        self.calls.append((tool, dict(arguments)))
+        handler = getattr(self, f"_do_{tool}")
+        return handler(arguments)
+
+    def _scope(self, arguments):
+        return (arguments.get("datapack_id") or self.DEFAULT_PACK,
+                arguments.get("agent_id"))
+
+    def _do_conversation_create(self, arguments):
+        return {"id": self._next("conv")}
+
+    def _do_conversation_add_message(self, arguments):
+        if not arguments.get("datapack_id"):
+            raise MekoToolError(
+                "conversation_add_message",
+                '{"error": "not_found", "detail": "conversation not found"}',
+            )
+        return {"status": "accepted", "message_id": self._next("msg")}
+
+    def _do_memory_add(self, arguments):
+        scope = self._scope(arguments)
+        memory_id = self._next("mem")
+        self.memories.setdefault(scope, {})[memory_id] = arguments["text"]
+        return {"results": [{"id": memory_id, "memory": arguments["text"]}]}
+
+    def _do_memory_search(self, arguments):
+        scope = self._scope(arguments)
+        query_words = set(arguments["query"].lower().split())
+        results = []
+        for memory_id, text in self.memories.get(scope, {}).items():
+            words = set(text.lower().split())
+            overlap = len(query_words & words) / max(len(query_words), 1)
+            if overlap > 0:
+                results.append(
+                    {"id": memory_id, "memory": text, "score": round(overlap, 3)}
+                )
+        results.sort(key=lambda r: -r["score"])
+        return {"results": results}
+
+    def _do_memory_promote(self, arguments):
+        scope = self._scope(arguments)
+        held = self.memories.get(scope, {})
+        inserted, not_found = [], []
+        for memory_id in arguments["memory_ids"]:
+            if memory_id in held:
+                inserted.append(memory_id)
+                self.promoted.add(memory_id)
+            else:
+                not_found.append(memory_id)
+        return {
+            "inserted_ids": inserted,
+            "updated_ids": [],
+            "not_found_ids": not_found,
+        }
+
+    def _do_track_token_usage(self, arguments):
+        return {"status": "recorded"}
+
+
+class LoopTests(unittest.TestCase):
+    def setUp(self):
+        self.fixtures = load_fixture_set(FIXTURE_DIR)
+        self.transport = FakeTransport()
+        self.loop = Loop(self.transport, DeterministicSolver(self.fixtures))
+        self.npm = next(
+            f for f in self.fixtures if f.id == "npm-eresolve-peer-conflict"
+        )
+
+    def test_first_encounter_solves_and_stores(self):
+        record = self.loop.run_encounter(self.npm, "first", "t-first")
+        self.assertEqual(record["path"], "solve-store")
+        self.assertIsNotNone(record["memory_id_stored"])
+        self.assertEqual(record["errors"], [])
+        tools = [tool for tool, _ in self.transport.calls]
+        self.assertEqual(tools[0], "conversation_create")
+        self.assertIn("memory_add", tools)
+        self.assertIn("track_token_usage", tools)
+        scope = (PROJECT_DATAPACK_ID, BUILD_AGENT_ID)
+        self.assertIn(record["memory_id_stored"], self.transport.memories[scope])
+
+    def test_baseline_never_touches_memory_writes(self):
+        record = self.loop.run_encounter(self.npm, "baseline", "t-base")
+        self.assertEqual(record["path"], "solve-baseline")
+        tools = [tool for tool, _ in self.transport.calls]
+        self.assertNotIn("memory_add", tools)
+        self.assertNotIn("memory_search", tools)
+
+    def test_recall_verifies_applies_and_promotes(self):
+        self.loop.run_encounter(self.npm, "first", "t-first")
+        record = self.loop.run_encounter(self.npm, "recall", "t-recall")
+        self.assertEqual(record["path"], "recall-verify-apply")
+        self.assertTrue(record["verify"]["passed"])
+        self.assertEqual(record["promote"]["inserted_ids"], [record["memory_id_recalled"]])
+        self.assertIn(record["memory_id_recalled"], self.transport.promoted)
+        self.assertIsNotNone(record["state_after_digest"])
+
+    def test_verify_failure_never_applies_and_files_the_gap(self):
+        self.loop.run_encounter(self.npm, "first", "t-first")
+        import dataclasses
+
+        drifted_state = {
+            "packages": {"react": "18.3.1", "@testing-library/react": "15.0.0"},
+            "env": {},
+            "files": dict(self.npm.state["files"]),
+        }
+        drifted = dataclasses.replace(self.npm, state=drifted_state)
+        record = self.loop.run_encounter(drifted, "recall", "t-drift")
+        self.assertEqual(record["path"], "recall-verify-fail-solve")
+        self.assertEqual(record["gaps"][0]["type"], "stale_memory")
+        self.assertTrue(
+            any("package_major" in miss for miss in record["gaps"][0]["misses"])
+        )
+        # The stale fix was not applied: no resulting state was produced,
+        # because the honest solver also refuses this state.
+        self.assertIsNone(record["state_after_digest"])
+
+    def test_recall_miss_falls_back_and_files_the_gap(self):
+        record = self.loop.run_encounter(self.npm, "recall", "t-miss")
+        self.assertEqual(record["path"], "recall-miss-solve")
+        self.assertEqual(record["gaps"][0]["type"], "recall_miss")
+        self.assertIsNone(record["memory_id_stored"])
+
+    def test_routing_law_on_every_call(self):
+        self.loop.run_encounter(self.npm, "first", "t-first")
+        self.loop.run_encounter(self.npm, "recall", "t-recall")
+        for tool, arguments in self.transport.calls:
+            if tool == "track_token_usage":
+                continue  # its schema carries no datapack_id or agent_id
+            self.assertEqual(
+                arguments.get("datapack_id"), PROJECT_DATAPACK_ID, tool
+            )
+            self.assertEqual(arguments.get("agent_id"), BUILD_AGENT_ID, tool)
+
+    def test_tokens_are_labeled_estimated(self):
+        record = self.loop.run_encounter(self.npm, "first", "t-first")
+        self.assertEqual(record["tokens"]["token_label"], "estimated")
+        self.assertGreater(record["tokens"]["output_tokens"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
