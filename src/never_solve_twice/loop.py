@@ -26,6 +26,21 @@ wiring, and every stored fix gains a replayable regression check through
 selflearning_verify. The correction layer is untouched by the routing:
 whatever the search returns is still verified precondition by
 precondition against the current state before anything is applied.
+
+Recall completeness (BUILD6): the search surfaces do not see the whole
+pack. Promotion MOVES a memory out of the searchable store into the
+promoted store -- same id, but memory_search and the context_search
+memory bucket no longer return it, and memory_get_by_id no longer finds
+it -- so every fix this loop ever promoted was invisible to its own
+recall, and the bucket it searched held only facts the platform extracts
+from this loop's own encounter conversations. Recall therefore completes
+a bucket miss with an exact census of both memory listings (promoted
+first, then regular), matching the payload's fixture id, and a
+successful apply maintains the invariant that a solved class keeps a
+live searchable copy: a fix applied out of the promoted store is
+anchored back into the searchable store, and a fix the apply promotes
+is re-stored behind its promotion. The census is exact, not ranked --
+trace facts can fill the bucket, but they cannot hide a fix from it.
 """
 
 from __future__ import annotations
@@ -45,8 +60,13 @@ BUILD_AGENT_ID = "never_solve_twice"
 STORE_MARKER = "NSTW-PAYLOAD "
 # The pack's conversational trace facts rank in the same memory bucket
 # as the stored fixes; recall asks for a deep enough page that a stored
-# fix is not crowded out of its own search by the traces around it.
+# fix is not crowded out of its own search by the traces around it. The
+# page is the fast path only -- the store census in _recall is what
+# guarantees the fix is found (BUILD6).
 RECALL_SEARCH_LIMIT = 25
+# Page size for the recall census of the memory listings. The server
+# caps page_size at 100; the census pages until the listing is read.
+CENSUS_PAGE_SIZE = 100
 
 
 def _describe_precondition(precondition: dict) -> str:
@@ -238,6 +258,12 @@ class Loop:
         conversation buckets are counted for the record, never parsed.
         The search's shape is kept on the encounter record as
         "recall_search".
+
+        A bucket miss is not the end of recall (BUILD6): promotion moves
+        a fix out of the searchable store, so the loop completes the
+        search with an exact census of both memory listings -- see
+        _census_scan. A census hit carries score None (a listing has no
+        ranking) and a "source" naming the store it was found in.
         """
         payload = self._call(
             "context_search",
@@ -261,6 +287,7 @@ class Loop:
             "memory_candidates": len(memories),
             "knowledge_base_candidates": len(results.get("knowledge_base") or []),
             "conversation_hits": len(conversation.get("hits") or []),
+            "store_census": None,
         }
         for result in memories:
             stored = parse_memory_text(str(result.get("memory", "")))
@@ -269,9 +296,64 @@ class Loop:
                     "memory_id": result.get("id"),
                     "score": result.get("score"),
                     "payload": stored,
+                    "source": "search",
                     "candidates_seen": len(memories),
                 }
-        return None
+        hit, scanned = self._census_scan(conversation_id, fixture.id)
+        self._recall_search_info["store_census"] = {
+            "scanned": scanned,
+            "source": hit["source"] if hit else None,
+        }
+        return hit
+
+    def _census_scan(self, conversation_id: str, fixture_id: str):
+        """Exact scan of both memory listings for one fixture's fix.
+
+        The listings are the pack's ground truth: memory_get_all reads
+        every row, where the searches read a ranked page of one store.
+        The promoted store is scanned first -- it is where a fix ends
+        up once this loop has promoted it -- then the regular store, in
+        case a fix was stored and never promoted and the ranked page
+        hid it behind trace facts. Matching is on the parsed payload's
+        fixture id, the same test the bucket scan applies, so old-format
+        and new-format stored texts are equally visible here. Returns
+        (hit or None, rows scanned).
+        """
+        scanned = 0
+        for promoted, source in (
+            (True, "promoted_store"),
+            (False, "regular_store"),
+        ):
+            page = 1
+            while True:
+                payload = self._call(
+                    "memory_get_all",
+                    {
+                        "conversation_id": conversation_id,
+                        "agent_id": BUILD_AGENT_ID,
+                        "datapack_id": PROJECT_DATAPACK_ID,
+                        "promoted": promoted,
+                        "page": page,
+                        "page_size": CENSUS_PAGE_SIZE,
+                    },
+                )
+                key = "promoted_memories" if promoted else "memories"
+                rows = payload.get(key) or []
+                for row in rows:
+                    scanned += 1
+                    stored = parse_memory_text(str(row.get("data", "")))
+                    if stored and stored.get("fixture_id") == fixture_id:
+                        return {
+                            "memory_id": row.get("id"),
+                            "score": None,
+                            "payload": stored,
+                            "source": source,
+                            "candidates_seen": scanned,
+                        }, scanned
+                if page >= (payload.get("total_pages") or 1):
+                    break
+                page += 1
+        return None, scanned
 
     def _store(self, conversation_id: str, payload: dict) -> str:
         payload = self._call(
@@ -319,6 +401,7 @@ class Loop:
             "conversation_id": None,
             "memory_id_stored": None,
             "memory_id_recalled": None,
+            "anchor_memory_id": None,
             "recall_score": None,
             "recall_search": None,
             "verify": None,
@@ -391,11 +474,20 @@ class Loop:
                     prompt_texts.append(
                         build_memory_text(hit["payload"])
                     )
+                    if hit["score"] is not None:
+                        found = (
+                            f"memory {hit['memory_id']} at score "
+                            f"{hit['score']}"
+                        )
+                    else:
+                        found = (
+                            f"memory {hit['memory_id']} from the "
+                            f"{hit['source']} census"
+                        )
                     self._log(
                         conversation_id,
                         "recall: hit",
-                        f"memory {hit['memory_id']} at score {hit['score']}; "
-                        "verifying before any application",
+                        f"{found}; verifying before any application",
                     )
                     self._verify_path(
                         record, fixture, conversation_id, hit, response_texts
@@ -522,6 +614,38 @@ class Loop:
             )
         return "solved"
 
+    def _store_anchor(self, record, conversation_id, hit):
+        """Re-store a searchable copy of a fix that was just applied.
+
+        Promotion moves a memory out of the store the searches read
+        (BUILD6's census): left alone, every successful apply would
+        strand its own fix, and the class's next encounter would miss
+        and solve again -- the failure this loop exists to prevent.
+        The anchor is the same payload filed again with memory_add; it
+        is written in the current stored format whatever format the
+        applied copy carried. A failed anchor does not un-apply the
+        fix: the failure is filed as a gap on the encounter record.
+        """
+        try:
+            anchor_id = self._store(conversation_id, hit["payload"])
+        except MekoError as error:
+            record["gaps"].append(
+                {
+                    "type": "anchor_store_failed",
+                    "memory_id": hit["memory_id"],
+                    "detail": "the applied fix could not be re-stored "
+                    f"as a searchable anchor: {error}",
+                }
+            )
+            return
+        record["anchor_memory_id"] = anchor_id
+        self._log(
+            conversation_id,
+            "anchor",
+            f"searchable copy of the fix filed as {anchor_id}; "
+            "the class stays recallable",
+        )
+
     def _verify_path(self, record, fixture, conversation_id, hit, response_texts):
         stored = hit["payload"]
         verification = verify_fix(stored, fixture.failure_text(), fixture.state)
@@ -546,18 +670,43 @@ class Loop:
                 "apply",
                 f"all preconditions hold; fix applied: {stored['fix']['summary']}",
             )
-            promote = self._promote(conversation_id, hit["memory_id"])
-            record["promote"] = promote
-            if hit["memory_id"] in promote.get("not_found_ids", []):
-                record["notes"].append(
-                    "promotion reported the memory under not_found_ids; "
-                    f"promote result filed verbatim: {promote}"
+            if hit.get("source") == "promoted_store":
+                # The fix already stands in shared knowledge; promoting
+                # it again is not a step that exists. What the apply
+                # owes the pack is the anchor: a searchable copy, so
+                # the next encounter finds this class in the bucket
+                # again (BUILD6).
+                record["promote"] = {
+                    "skipped": "fix already in the promoted store",
+                    "inserted_ids": [],
+                    "updated_ids": [],
+                    "not_found_ids": [],
+                }
+                self._log(
+                    conversation_id,
+                    "promote",
+                    "fix already stands in the promoted store; "
+                    "no promotion to make",
                 )
-            self._log(
-                conversation_id,
-                "promote",
-                f"promotion result: {json.dumps(promote, sort_keys=True)}",
-            )
+                self._store_anchor(record, conversation_id, hit)
+            else:
+                promote = self._promote(conversation_id, hit["memory_id"])
+                record["promote"] = promote
+                if hit["memory_id"] in promote.get("not_found_ids", []):
+                    record["notes"].append(
+                        "promotion reported the memory under not_found_ids; "
+                        f"promote result filed verbatim: {promote}"
+                    )
+                self._log(
+                    conversation_id,
+                    "promote",
+                    f"promotion result: {json.dumps(promote, sort_keys=True)}",
+                )
+                if hit["memory_id"] in promote.get("inserted_ids", []):
+                    # The promotion moved the fix out of the searchable
+                    # store; re-store a searchable copy behind it, so
+                    # this class stays recallable (BUILD6).
+                    self._store_anchor(record, conversation_id, hit)
             record["path"] = "recall-verify-apply"
         else:
             record["gaps"].append(

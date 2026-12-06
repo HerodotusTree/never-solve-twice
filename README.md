@@ -16,7 +16,10 @@ again.
    in one step instead of a second full solve. Recall runs through Meko's
    `context_search` -- the one search surface the platform's self-learning
    log records -- so a recall miss files itself as a shortfall there, and
-   every stored fix can be replay-checked with `selflearning_verify`.
+   every stored fix can be replay-checked with `selflearning_verify`. A
+   search miss is not the end of recall: the loop completes it with an
+   exact census of both memory listings (see the promotion note below),
+   so a stored fix is found wherever in the datapack it stands.
 4. **Verify.** The recalled fix is never applied blind. Each stored
    precondition is checked against the current state, as data. All hold →
    apply. Any miss → fall back to the solver and file the stale entry as a
@@ -27,7 +30,11 @@ again.
 
 After a verified recall, the fix is promoted inside the datapack from the
 solving agent's memory into shared knowledge, so a second agent's one-step
-recall is a promotion story.
+recall is a promotion story. Promotion on this platform is a move: the
+promoted memory leaves the store the searches read, so the loop keeps a
+live searchable copy of the fix behind every promotion (an anchor), and
+the recall census above reads the promoted store directly. A solved
+failure stays solved -- promotion cannot strand its own fix.
 
 ## Layout
 
@@ -52,7 +59,9 @@ recall is a promotion story.
 - `demo/` — the self-learning routing demonstration: a fourth failure
   fixture (kept out of the frozen set) and the script that runs the loop
   live so a recall miss lands in Meko's self-learning log, its fix is
-  stored, and the platform's replay verdict is read back.
+  stored, and the platform's replay verdict is read back. Also the
+  stored-fix format demonstration and the trace-crowding proof, which
+  runs the cpp-linker class's recall before and after the BUILD6 fix.
 - `runs/` — per-run records written by the harness (not source; git-ignored).
 
 ## Meko transports

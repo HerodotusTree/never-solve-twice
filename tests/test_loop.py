@@ -1,3 +1,4 @@
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -25,14 +26,18 @@ class FakeTransport:
 
     State is scoped by (datapack_id, agent_id); a call without a
     datapack_id routes to the default pack, silently, as the real server
-    does. Promotion resolves ids inside one pack only.
+    does. Promotion resolves ids inside one pack only -- and MOVES the
+    memory out of the searchable store into the promoted store, as the
+    real server does (BUILD6's census): after promotion the searches no
+    longer return the memory, and only the promoted listing shows it.
     """
 
     DEFAULT_PACK = "default-pack"
 
     def __init__(self):
         self.calls = []
-        self.memories = {}  # (pack, agent) -> {id: text}
+        self.memories = {}  # (pack, agent) -> {id: text}, the searchable store
+        self.promoted_memories = {}  # (pack, agent) -> {id: text}
         self.promoted = set()
         self._seq = 0
 
@@ -110,12 +115,50 @@ class FakeTransport:
             if memory_id in held:
                 inserted.append(memory_id)
                 self.promoted.add(memory_id)
+                # The platform move: out of the searchable store, into
+                # the promoted store, under the same id.
+                self.promoted_memories.setdefault(scope, {})[memory_id] = (
+                    held.pop(memory_id)
+                )
             else:
                 not_found.append(memory_id)
         return {
             "inserted_ids": inserted,
             "updated_ids": [],
             "not_found_ids": not_found,
+        }
+
+    def _do_memory_get_all(self, arguments):
+        scope = self._scope(arguments)
+        promoted = bool(arguments.get("promoted"))
+        store = (
+            self.promoted_memories.get(scope, {})
+            if promoted
+            else self.memories.get(scope, {})
+        )
+        page = arguments.get("page") or 1
+        page_size = arguments.get("page_size") or 20
+        items = sorted(store.items())
+        total = len(items)
+        total_pages = max(1, -(-total // page_size))
+        start = (page - 1) * page_size
+        rows = [
+            {
+                "id": memory_id,
+                "data": text,
+                "agent_id": scope[1],
+                "conversation_id": None,
+                "created_at": "2026-12-06T00:00:00Z",
+            }
+            for memory_id, text in items[start:start + page_size]
+        ]
+        key = "promoted_memories" if promoted else "memories"
+        return {
+            key: rows,
+            "total": total,
+            "total_pages": total_pages,
+            "page": page,
+            "page_size": page_size,
         }
 
     def _do_track_token_usage(self, arguments):
@@ -403,3 +446,129 @@ class StoredTextFormatTests(unittest.TestCase):
         self.assertIn("package node is at major version 20", text)
         self.assertIn("run: make synthetic", text)
         self.assertEqual(parse_memory_text(text), payload)
+
+
+class StoreCensusTests(unittest.TestCase):
+    """BUILD6: recall is complete over both stores, and an apply never
+    strands its own fix behind a promotion.
+
+    The platform moves a promoted memory out of the searchable store
+    (the fake now models the move); before BUILD6 every fix the loop
+    promoted was invisible to the loop's own recall. The census finds
+    the fix in whichever store holds it, and the anchor keeps a
+    searchable copy behind every promotion.
+    """
+
+    def setUp(self):
+        self.fixtures = load_fixture_set(FIXTURE_DIR)
+        self.transport = FakeTransport()
+        self.loop = Loop(self.transport, DeterministicSolver(self.fixtures))
+        self.npm = next(
+            f for f in self.fixtures if f.id == "npm-eresolve-peer-conflict"
+        )
+        self.scope = (PROJECT_DATAPACK_ID, BUILD_AGENT_ID)
+
+    def _seed_promoted(self, text):
+        added = self.transport.call(
+            "memory_add",
+            {
+                "text": text,
+                "conversation_id": "conv-seed",
+                "agent_id": BUILD_AGENT_ID,
+                "datapack_id": PROJECT_DATAPACK_ID,
+            },
+        )
+        memory_id = added["results"][0]["id"]
+        self.transport.call(
+            "memory_promote",
+            {
+                "conversation_id": "conv-seed",
+                "agent_id": BUILD_AGENT_ID,
+                "datapack_id": PROJECT_DATAPACK_ID,
+                "memory_ids": [memory_id],
+            },
+        )
+        self.transport.calls.clear()
+        return memory_id
+
+    def test_recall_finds_fix_living_only_in_the_promoted_store(self):
+        seeded = self._seed_promoted(build_memory_text(self.npm.as_stored_payload()))
+        self.assertNotIn(seeded, self.transport.memories.get(self.scope, {}))
+        self.assertIn(seeded, self.transport.promoted_memories[self.scope])
+        record = self.loop.run_encounter(self.npm, "recall", "t-census")
+        self.assertEqual(record["path"], "recall-verify-apply")
+        self.assertEqual(record["memory_id_recalled"], seeded)
+        census = record["recall_search"]["store_census"]
+        self.assertEqual(census["source"], "promoted_store")
+        # Already collective: no second promotion was attempted.
+        tools = [tool for tool, _ in self.transport.calls]
+        self.assertNotIn("memory_promote", tools)
+        self.assertIn("skipped", record["promote"])
+        # And the apply left a searchable anchor behind.
+        anchor = record["anchor_memory_id"]
+        self.assertIsNotNone(anchor)
+        self.assertIn(anchor, self.transport.memories[self.scope])
+        self.assertEqual(
+            parse_memory_text(self.transport.memories[self.scope][anchor])[
+                "fixture_id"
+            ],
+            self.npm.id,
+        )
+
+    def test_bucket_hit_promotes_and_leaves_an_anchor(self):
+        first = self.loop.run_encounter(self.npm, "first", "t-first")
+        stored = first["memory_id_stored"]
+        record = self.loop.run_encounter(self.npm, "recall", "t-recall")
+        self.assertEqual(record["path"], "recall-verify-apply")
+        self.assertIsNone(record["recall_search"]["store_census"])
+        self.assertEqual(record["promote"]["inserted_ids"], [stored])
+        # The promotion moved the original out of the searchable store;
+        # the anchor stands in its place.
+        self.assertIn(stored, self.transport.promoted_memories[self.scope])
+        self.assertNotIn(stored, self.transport.memories[self.scope])
+        anchor = record["anchor_memory_id"]
+        self.assertIsNotNone(anchor)
+        self.assertIn(anchor, self.transport.memories[self.scope])
+        # The next encounter finds the class in the bucket again.
+        third = self.loop.run_encounter(self.npm, "recall", "t-recall-2")
+        self.assertEqual(third["path"], "recall-verify-apply")
+        self.assertEqual(third["memory_id_recalled"], anchor)
+        self.assertIsNone(third["recall_search"]["store_census"])
+
+    def test_census_runs_only_when_the_bucket_misses(self):
+        self.loop.run_encounter(self.npm, "first", "t-first")
+        before = len(self.transport.calls)
+        self.loop.run_encounter(self.npm, "recall", "t-recall")
+        new_tools = [tool for tool, _ in self.transport.calls[before:]]
+        self.assertNotIn("memory_get_all", new_tools)
+
+    def test_old_format_fix_in_the_promoted_store_still_applies(self):
+        payload = self.npm.as_stored_payload()
+        old_text = (
+            f"Failure fix: {payload['title']}. "
+            f"Signature: {payload['signature']}. "
+            f"Fix: {payload['fix']['summary']}"
+            + "\n\n"
+            + STORE_MARKER
+            + json.dumps(payload, sort_keys=True)
+        )
+        seeded = self._seed_promoted(old_text)
+        record = self.loop.run_encounter(self.npm, "recall", "t-old")
+        self.assertEqual(record["path"], "recall-verify-apply")
+        self.assertEqual(record["memory_id_recalled"], seeded)
+        self.assertTrue(record["verify"]["passed"])
+        # The anchor is written in the current format, same payload.
+        anchor_text = self.transport.memories[self.scope][
+            record["anchor_memory_id"]
+        ]
+        self.assertTrue(anchor_text.startswith("Failure record:"))
+        self.assertEqual(parse_memory_text(anchor_text), payload)
+
+    def test_recall_miss_after_census_still_files_the_gap(self):
+        record = self.loop.run_encounter(self.npm, "recall", "t-miss")
+        self.assertEqual(record["path"], "recall-miss-solve")
+        self.assertEqual(record["gaps"][0]["type"], "recall_miss")
+        census = record["recall_search"]["store_census"]
+        self.assertIsNotNone(census)
+        self.assertIsNone(census["source"])
+        self.assertEqual(census["scanned"], 0)
