@@ -8,6 +8,7 @@ from never_solve_twice.fixtures import load_fixture_set
 from never_solve_twice.loop import (
     BUILD_AGENT_ID,
     PROJECT_DATAPACK_ID,
+    RECALL_SEARCH_LIMIT,
     Loop,
     parse_memory_text,
 )
@@ -76,6 +77,28 @@ class FakeTransport:
                 )
         results.sort(key=lambda r: -r["score"])
         return {"results": results}
+
+    def _do_context_search(self, arguments):
+        scope = self._scope(arguments)
+        query_words = set(arguments["query"].lower().split())
+        rows = []
+        for memory_id, text in self.memories.get(scope, {}).items():
+            words = set(text.lower().split())
+            overlap = len(query_words & words) / max(len(query_words), 1)
+            if overlap > 0:
+                rows.append(
+                    {"id": memory_id, "memory": text, "score": round(overlap, 3)}
+                )
+        rows.sort(key=lambda r: -r["score"])
+        rows = rows[: arguments.get("limit") or 10]
+        return {
+            "results": {
+                "knowledge_base": [],
+                "memory": rows,
+                "conversation": {"hits": [], "thread": []},
+            },
+            "match_quality": "high" if rows else "low",
+        }
 
     def _do_memory_promote(self, arguments):
         scope = self._scope(arguments)
@@ -170,6 +193,47 @@ class LoopTests(unittest.TestCase):
             if tool == "track_token_usage":
                 continue  # its schema carries datapack_id but no agent_id
             self.assertEqual(arguments.get("agent_id"), BUILD_AGENT_ID, tool)
+
+    def test_recall_routes_through_context_search(self):
+        self.loop.run_encounter(self.npm, "first", "t-first")
+        record = self.loop.run_encounter(self.npm, "recall", "t-recall")
+        self.assertEqual(record["path"], "recall-verify-apply")
+        tools = [tool for tool, _ in self.transport.calls]
+        self.assertIn("context_search", tools)
+        self.assertNotIn("memory_search", tools)
+        search = record["recall_search"]
+        self.assertEqual(search["tool"], "context_search")
+        self.assertEqual(search["match_quality"], "high")
+        self.assertGreaterEqual(search["memory_candidates"], 1)
+        self.assertEqual(search["knowledge_base_candidates"], 0)
+
+    def test_context_search_call_carries_the_log_fields(self):
+        self.loop.run_encounter(self.npm, "first", "t-first")
+        searches = [
+            args for tool, args in self.transport.calls
+            if tool == "context_search"
+        ]
+        self.assertEqual(len(searches), 1)
+        arguments = searches[0]
+        self.assertEqual(arguments["query"], self.npm.log_excerpt)
+        self.assertEqual(arguments["prompt"], self.npm.signature)
+        self.assertEqual(arguments["limit"], RECALL_SEARCH_LIMIT)
+        self.assertTrue(arguments["conversation_id"])
+
+    def test_baseline_makes_no_search_call(self):
+        self.loop.run_encounter(self.npm, "baseline", "t-base")
+        tools = [tool for tool, _ in self.transport.calls]
+        self.assertNotIn("context_search", tools)
+        self.assertNotIn("memory_search", tools)
+
+    def test_recall_miss_is_a_context_search_and_files_the_gap(self):
+        record = self.loop.run_encounter(self.npm, "recall", "t-miss")
+        self.assertEqual(record["path"], "recall-miss-solve")
+        self.assertEqual(record["gaps"][0]["type"], "recall_miss")
+        tools = [tool for tool, _ in self.transport.calls]
+        self.assertIn("context_search", tools)
+        self.assertEqual(record["recall_search"]["match_quality"], "low")
+        self.assertEqual(record["recall_search"]["memory_candidates"], 0)
 
     def test_tokens_are_labeled_estimated(self):
         record = self.loop.run_encounter(self.npm, "first", "t-first")

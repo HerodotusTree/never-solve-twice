@@ -13,7 +13,10 @@ again.
 2. **Store.** The fix is filed to Meko memory with the failure signature and
    the preconditions the fix depends on (packages, versions, env, files).
 3. **Recall.** When the signature appears again, memory returns the stored fix
-   in one step instead of a second full solve.
+   in one step instead of a second full solve. Recall runs through Meko's
+   `context_search` -- the one search surface the platform's self-learning
+   log records -- so a recall miss files itself as a shortfall there, and
+   every stored fix can be replay-checked with `selflearning_verify`.
 4. **Verify.** The recalled fix is never applied blind. Each stored
    precondition is checked against the current state, as data. All hold →
    apply. Any miss → fall back to the solver and file the stale entry as a
@@ -46,6 +49,10 @@ recall is a promotion story.
   - `harness.py` — the A/B runner that files per-run records.
 - `tests/` — unit tests for fixture parsing, the solver, and the verify step,
   plus the loop against an in-memory fake transport.
+- `demo/` — the self-learning routing demonstration: a fourth failure
+  fixture (kept out of the frozen set) and the script that runs the loop
+  live so a recall miss lands in Meko's self-learning log, its fix is
+  stored, and the platform's replay verdict is read back.
 - `runs/` — per-run records written by the harness (not source; git-ignored).
 
 ## Meko transports

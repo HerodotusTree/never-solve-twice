@@ -6,7 +6,8 @@ An encounter is one failure presented once, in one of three modes:
               and the fix is stored to Meko memory.
 - "baseline": recall is disabled by design (the control); the solver works
               again at full price. Nothing is stored.
-- "recall":   memory is searched. A hit is verified precondition by
+- "recall":   memory is searched (through context_search; see _recall).
+              A hit is verified precondition by
               precondition against the current state before anything is
               applied; a pass applies and promotes, a miss or a failed
               verification falls back to the solver and files the gap.
@@ -16,6 +17,15 @@ call): the project datapack id is passed explicitly wherever an operation
 accepts one, the build agent id is constant, one conversation is created
 per encounter and threaded through every call, and each step is logged
 into that conversation.
+
+Recall routing (BUILD3's recommendation, implemented): recall runs
+through context_search, the one search surface Meko's self-learning log
+records -- memory_search never enters that log. A recall miss therefore
+files itself as a platform shortfall (an add_context to-do) with no extra
+wiring, and every stored fix gains a replayable regression check through
+selflearning_verify. The correction layer is untouched by the routing:
+whatever the search returns is still verified precondition by
+precondition against the current state before anything is applied.
 """
 
 from __future__ import annotations
@@ -33,6 +43,10 @@ from .verify import verify_fix
 PROJECT_DATAPACK_ID = "bbf2a59e-73fd-411f-8bc4-0d8dab379402"
 BUILD_AGENT_ID = "never_solve_twice"
 STORE_MARKER = "NSTW-PAYLOAD "
+# The pack's conversational trace facts rank in the same memory bucket
+# as the stored fixes; recall asks for a deep enough page that a stored
+# fix is not crowded out of its own search by the traces around it.
+RECALL_SEARCH_LIMIT = 25
 
 
 def build_memory_text(payload: dict) -> str:
@@ -69,6 +83,7 @@ class Loop:
         self.transport = transport
         self.solver = solver
         self._calls = []
+        self._recall_search_info = None
 
     # -- Meko plumbing ----------------------------------------------------
 
@@ -103,25 +118,48 @@ class Loop:
         )
 
     def _recall(self, conversation_id: str, fixture):
-        """Search memory for this fixture's fix. Returns a hit dict or None."""
+        """Search memory for this fixture's fix. Returns a hit dict or None.
+
+        The search is a context_search: it is the surface the platform's
+        self-learning log records, so this recall -- hit or miss -- is
+        visible to selflearning_query_log, and a miss lands there as a
+        shortfall on its own. Only the memory bucket can carry a stored
+        fix (fixes are filed with memory_add); the knowledge-base and
+        conversation buckets are counted for the record, never parsed.
+        The search's shape is kept on the encounter record as
+        "recall_search".
+        """
         payload = self._call(
-            "memory_search",
+            "context_search",
             {
                 "query": fixture.log_excerpt,
+                "prompt": fixture.signature,
                 "conversation_id": conversation_id,
                 "agent_id": BUILD_AGENT_ID,
                 "datapack_id": PROJECT_DATAPACK_ID,
+                "limit": RECALL_SEARCH_LIMIT,
             },
         )
-        results = payload.get("results", [])
-        for result in results:
+        results = payload.get("results", {})
+        if not isinstance(results, dict):
+            results = {}
+        memories = results.get("memory") or []
+        conversation = results.get("conversation") or {}
+        self._recall_search_info = {
+            "tool": "context_search",
+            "match_quality": payload.get("match_quality"),
+            "memory_candidates": len(memories),
+            "knowledge_base_candidates": len(results.get("knowledge_base") or []),
+            "conversation_hits": len(conversation.get("hits") or []),
+        }
+        for result in memories:
             stored = parse_memory_text(str(result.get("memory", "")))
             if stored and stored.get("fixture_id") == fixture.id:
                 return {
                     "memory_id": result.get("id"),
                     "score": result.get("score"),
                     "payload": stored,
-                    "candidates_seen": len(results),
+                    "candidates_seen": len(memories),
                 }
         return None
 
@@ -158,6 +196,7 @@ class Loop:
             raise ValueError(f"unknown mode {mode!r}")
         started = time.perf_counter()
         self._calls = []
+        self._recall_search_info = None
         if hasattr(self.solver, "reset_usage"):
             self.solver.reset_usage()
         record = {
@@ -171,6 +210,7 @@ class Loop:
             "memory_id_stored": None,
             "memory_id_recalled": None,
             "recall_score": None,
+            "recall_search": None,
             "verify": None,
             "promote": None,
             "gaps": [],
@@ -201,6 +241,7 @@ class Loop:
                 )
             else:
                 hit = self._recall(conversation_id, fixture)
+                record["recall_search"] = self._recall_search_info
                 if hit is None:
                     self._log(
                         conversation_id,
