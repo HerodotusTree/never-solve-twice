@@ -125,11 +125,11 @@ class Loop:
                 }
         return None
 
-    def _store(self, conversation_id: str, fixture) -> str:
+    def _store(self, conversation_id: str, payload: dict) -> str:
         payload = self._call(
             "memory_add",
             {
-                "text": build_memory_text(fixture.as_stored_payload()),
+                "text": build_memory_text(payload),
                 "conversation_id": conversation_id,
                 "agent_id": BUILD_AGENT_ID,
                 "datapack_id": PROJECT_DATAPACK_ID,
@@ -158,6 +158,8 @@ class Loop:
             raise ValueError(f"unknown mode {mode!r}")
         started = time.perf_counter()
         self._calls = []
+        if hasattr(self.solver, "reset_usage"):
+            self.solver.reset_usage()
         record = {
             "run_id": run_id,
             "fixture_id": fixture.id,
@@ -191,8 +193,12 @@ class Loop:
                 f"failure presented: {fixture.signature}",
             )
             if mode == "baseline":
-                self._solve_path(record, fixture, conversation_id, response_texts)
-                record["path"] = "solve-baseline"
+                status = self._solve_path(
+                    record, fixture, conversation_id, response_texts
+                )
+                record["path"] = (
+                    "solve-baseline" if status == "solved" else "solve-failed"
+                )
             else:
                 hit = self._recall(conversation_id, fixture)
                 if hit is None:
@@ -209,16 +215,25 @@ class Loop:
                                 f"{fixture.id}; fell back to the solver",
                             }
                         )
-                    self._solve_path(
+                    status = self._solve_path(
                         record,
                         fixture,
                         conversation_id,
                         response_texts,
                         store=(mode == "first"),
                     )
-                    record["path"] = (
-                        "solve-store" if mode == "first" else "recall-miss-solve"
-                    )
+                    if mode == "first":
+                        record["path"] = {
+                            "solved": "solve-store",
+                            "rejected": "solve-rejected",
+                            "unsolved": "solve-failed",
+                        }[status]
+                    else:
+                        record["path"] = (
+                            "recall-miss-solve"
+                            if status == "solved"
+                            else "recall-miss-solve-failed"
+                        )
                 else:
                     record["memory_id_recalled"] = hit["memory_id"]
                     record["recall_score"] = hit["score"]
@@ -234,21 +249,37 @@ class Loop:
                     self._verify_path(
                         record, fixture, conversation_id, hit, response_texts
                     )
-            tokens = estimate_exchange(prompt_texts, response_texts)
-            record["tokens"] = tokens
-            self._call(
-                "track_token_usage",
-                {
-                    "conversation_id": conversation_id,
-                    "name": f"nstw-{mode}-estimated",
-                    "input_tokens": tokens["input_tokens"],
-                    "output_tokens": tokens["output_tokens"],
-                },
+            usage = (
+                self.solver.usage_totals()
+                if hasattr(self.solver, "usage_totals")
+                else None
             )
+            if usage is not None:
+                tokens = {
+                    "input_tokens": usage["input_tokens"],
+                    "output_tokens": usage["output_tokens"],
+                    "token_label": "measured",
+                    "source": "ollama prompt_eval_count/eval_count",
+                    "model": usage.get("model"),
+                    "solver_calls": usage.get("calls"),
+                }
+            else:
+                tokens = estimate_exchange(prompt_texts, response_texts)
+            record["tokens"] = tokens
+            track_arguments = {
+                "conversation_id": conversation_id,
+                "name": f"nstw-{mode}-{tokens['token_label']}",
+                "input_tokens": tokens["input_tokens"],
+                "output_tokens": tokens["output_tokens"],
+                "datapack_id": PROJECT_DATAPACK_ID,
+            }
+            if tokens.get("model"):
+                track_arguments["model"] = tokens["model"]
+            self._call("track_token_usage", track_arguments)
             self._log(
                 conversation_id,
                 "measure",
-                f"path {record['path']}; tokens (estimated) "
+                f"path {record['path']}; tokens ({tokens['token_label']}) "
                 f"in {tokens['input_tokens']} out {tokens['output_tokens']}",
             )
         except MekoError as error:
@@ -262,30 +293,83 @@ class Loop:
     # -- paths ---------------------------------------------------------------
 
     def _solve_path(self, record, fixture, conversation_id, response_texts, store=False):
+        """Run the solver. Returns "solved", "rejected", or "unsolved".
+
+        A solver that proposes its own fix (the LLM solver) has that fix
+        checked by the verify step here, before anything is stored or
+        applied -- the solver's own self-check is not the trust layer. A
+        rejected proposal is neither stored nor applied, and the encounter
+        files the failure instead.
+        """
         solution = self.solver.solve(fixture.failure_text(), fixture.state)
+        report = getattr(self.solver, "last_solve_report", None)
+        if report is not None:
+            record["solve_report"] = report
         if solution is None:
             record["errors"].append(
                 f"solver returned no solution for {fixture.id}"
             )
-            record["notes"].append("failure left unsolved by the deterministic solver")
+            record["notes"].append("failure left unsolved by the solver")
             self._log(conversation_id, "solve: no solution", "solver derived no fix")
-            return
+            return "unsolved"
         response_texts.append(solution.work_text)
         response_texts.append(solution.fix["summary"])
+        if solution.proposal is not None:
+            payload = {
+                "kind": "failure_fix",
+                "fixture_id": fixture.id,
+                "title": fixture.title,
+                "signature": fixture.signature,
+                "signature_terms": list(solution.proposal["signature_terms"]),
+                "preconditions": solution.proposal["preconditions"],
+                "fix": solution.fix,
+                "solver": self.solver.description,
+            }
+            verification = verify_fix(payload, fixture.failure_text(), fixture.state)
+            record["solve_verify"] = verification.as_dict()
+            transcript = [f"signature_ok: {verification.signature_ok}"]
+            transcript.extend(
+                f"precondition {check.precondition.get('kind')} "
+                f"[{'ok' if check.ok else 'MISS'}] {check.detail}"
+                for check in verification.checks
+            )
+            self._log(
+                conversation_id,
+                "verify (solver proposal, before store)",
+                "\n".join(transcript),
+            )
+            if not verification.passed:
+                record["errors"].append(
+                    "solver proposal failed verification and was neither "
+                    "stored nor applied: " + "; ".join(verification.misses)
+                )
+                record["notes"].append(
+                    "the solver's own fix did not pass the verify step; "
+                    "the failure is filed unsolved for this encounter"
+                )
+                self._log(
+                    conversation_id,
+                    "solve: proposal rejected by verify step",
+                    "misses: " + "; ".join(verification.misses),
+                )
+                return "rejected"
+        else:
+            payload = fixture.as_stored_payload()
         record["state_after_digest"] = _digest(solution.fix["resulting_state"])
         self._log(
             conversation_id,
             "solve: derived",
-            f"{solution.fixture_id}: {solution.fix['summary']}",
+            f"{solution.fixture_id or fixture.id}: {solution.fix['summary']}",
         )
         if store:
-            memory_id = self._store(conversation_id, fixture)
+            memory_id = self._store(conversation_id, payload)
             record["memory_id_stored"] = memory_id
             self._log(
                 conversation_id,
                 "store",
                 f"fix filed to memory as {memory_id} with its preconditions",
             )
+        return "solved"
 
     def _verify_path(self, record, fixture, conversation_id, hit, response_texts):
         stored = hit["payload"]

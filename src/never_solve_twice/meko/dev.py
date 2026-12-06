@@ -25,8 +25,10 @@ DEFAULT_CLIENT = os.path.expanduser(
 
 
 class DevClientTransport:
-    def __init__(self, client_path: str = DEFAULT_CLIENT, timeout: int = 180):
-        self._client = Path(client_path)
+    def __init__(self, client_path: str = None, timeout: int = 180):
+        self._client = Path(
+            client_path or os.environ.get("NSTW_DEV_CLIENT") or DEFAULT_CLIENT
+        )
         if not self._client.exists():
             raise MekoError(f"dev client not found at {client_path}")
         self._timeout = timeout

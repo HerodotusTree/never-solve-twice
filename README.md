@@ -32,10 +32,13 @@ recall is a promotion story.
   signature, its preconditions as checked quantities, and its verified fix.
 - `src/never_solve_twice/` — the loop. Standard library only.
   - `fixtures.py` — fixture loading and validation.
-  - `solver.py` — the solver interface and a deterministic solver over the
-    fixture set (signature matching plus precondition derivation). An LLM
-    solver can implement the same interface later; nothing in the loop
-    depends on which solver is behind it.
+  - `solver.py` — the solver interface and two solvers behind it. The
+    deterministic solver works the fixture set (signature matching plus
+    precondition derivation) and is the offline fallback. The Ollama
+    solver is an LLM solver: a local model proposes the fix as structured
+    data -- its own signature terms, preconditions, and fix -- which is
+    validated as data and machine-checked before use. Nothing in the loop
+    depends on which solver is behind the interface.
   - `verify.py` — precondition verification of a recalled fix.
   - `tokens.py` — the deterministic local token estimator (see below).
   - `meko/` — the Meko layer: two transports behind one interface.
@@ -63,7 +66,8 @@ transports:
 - **Development transport** (`meko/dev.py`) shells out to a local MCP client
   that holds the credential in a vault, so development runs never place a key
   in the project, its config, or its logs. It is the transport the filed build
-  runs used.
+  runs used. The client path defaults to the local vault-backed client and
+  can be overridden with `NSTW_DEV_CLIENT`.
 
 Routing discipline, hard-coded and applied on every call: the project
 datapack id is passed explicitly wherever an operation accepts one (omitting
@@ -79,14 +83,21 @@ PYTHONPATH=src python3 -m unittest discover -s tests
 
 # A/B harness over the frozen fixtures (writes records under runs/)
 PYTHONPATH=src python3 -m never_solve_twice.harness
+
+# Solver selection: the LLM solver (a local Ollama seat) ...
+NSTW_SOLVER=ollama PYTHONPATH=src python3 -m never_solve_twice.harness
+# ... or the deterministic offline fallback (the default)
+NSTW_SOLVER=deterministic PYTHONPATH=src python3 -m never_solve_twice.harness
 ```
 
 ## A note on the numbers
 
-Wall-clock times in the run records are measured. Token counts at this stage
-come from a deterministic local estimator over each run's actual prompt and
-response texts, and are labeled `"estimated"` in every record. They are a
-stand-in for provider usage counts, which replace them when an LLM solver is
-wired behind the solver interface. The deterministic solver's own record
-states plainly what it is: a closed-world derivation over the fixture set,
-not an expensive search.
+Wall-clock times in the run records are measured. Token counts depend on the
+solver, and every record labels which kind it carries. With the LLM solver
+wired behind the solver interface, the counts are the provider's own usage
+metadata (Ollama's `prompt_eval_count` / `eval_count`), accumulated across
+every attempt the solve took, and are labeled `"measured"`. With the
+deterministic solver, the counts come from a deterministic local estimator
+over the run's actual prompt and response texts and are labeled
+`"estimated"`. The deterministic solver's own record states plainly what it
+is: a closed-world derivation over the fixture set, not an expensive search.

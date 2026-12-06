@@ -5,9 +5,14 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from never_solve_twice.fixtures import load_fixture_set
-from never_solve_twice.loop import BUILD_AGENT_ID, PROJECT_DATAPACK_ID, Loop
+from never_solve_twice.loop import (
+    BUILD_AGENT_ID,
+    PROJECT_DATAPACK_ID,
+    Loop,
+    parse_memory_text,
+)
 from never_solve_twice.meko.base import MekoToolError
-from never_solve_twice.solver import DeterministicSolver
+from never_solve_twice.solver import DeterministicSolver, Solution
 
 FIXTURE_DIR = Path(__file__).resolve().parents[1] / "fixtures"
 
@@ -159,11 +164,11 @@ class LoopTests(unittest.TestCase):
         self.loop.run_encounter(self.npm, "first", "t-first")
         self.loop.run_encounter(self.npm, "recall", "t-recall")
         for tool, arguments in self.transport.calls:
-            if tool == "track_token_usage":
-                continue  # its schema carries no datapack_id or agent_id
             self.assertEqual(
                 arguments.get("datapack_id"), PROJECT_DATAPACK_ID, tool
             )
+            if tool == "track_token_usage":
+                continue  # its schema carries datapack_id but no agent_id
             self.assertEqual(arguments.get("agent_id"), BUILD_AGENT_ID, tool)
 
     def test_tokens_are_labeled_estimated(self):
@@ -174,3 +179,102 @@ class LoopTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StubProposalSolver:
+    """A solver that proposes its own fix, with provider-style usage."""
+
+    description = "stub proposal solver (tests)"
+
+    measures_tokens = True
+
+    def __init__(self, fixture, mutate=None):
+        self._fixture = fixture
+        self._mutate = mutate
+        self.last_solve_report = None
+        self._usage = {"input_tokens": 0, "output_tokens": 0, "calls": 0}
+
+    def reset_usage(self):
+        self._usage = {"input_tokens": 0, "output_tokens": 0, "calls": 0}
+
+    def usage_totals(self):
+        return {**self._usage, "model": "stub-model"}
+
+    def solve(self, failure_text, state):
+        self._usage["input_tokens"] += 111
+        self._usage["output_tokens"] += 42
+        self._usage["calls"] += 1
+        payload = self._fixture.as_stored_payload()
+        proposal = {
+            "signature_terms": list(payload["signature_terms"]),
+            "preconditions": [dict(p) for p in payload["preconditions"]],
+            "fix": payload["fix"],
+        }
+        if self._mutate:
+            proposal = self._mutate(proposal)
+        self.last_solve_report = {
+            "solver": self.description,
+            "outcome": "solved",
+            "attempts": [{"attempt": 1, "outcome": "accepted"}],
+            "usage": self.usage_totals(),
+        }
+        return Solution(
+            fixture_id="",
+            fix=proposal["fix"],
+            derivation=["stub derivation"],
+            work_text="stub work",
+            proposal=proposal,
+        )
+
+
+class ProposalLoopTests(unittest.TestCase):
+    def setUp(self):
+        self.fixtures = load_fixture_set(FIXTURE_DIR)
+        self.npm = next(
+            f for f in self.fixtures if f.id == "npm-eresolve-peer-conflict"
+        )
+        self.transport = FakeTransport()
+
+    def test_proposal_is_verified_stored_and_measured(self):
+        loop = Loop(self.transport, StubProposalSolver(self.npm))
+        record = loop.run_encounter(self.npm, "first", "t-prop")
+        self.assertEqual(record["path"], "solve-store")
+        self.assertTrue(record["solve_verify"]["passed"])
+        self.assertEqual(record["tokens"]["token_label"], "measured")
+        self.assertEqual(record["tokens"]["input_tokens"], 111)
+        self.assertEqual(record["tokens"]["output_tokens"], 42)
+        self.assertEqual(record["solve_report"]["outcome"], "solved")
+        scope = (PROJECT_DATAPACK_ID, BUILD_AGENT_ID)
+        stored_text = self.transport.memories[scope][record["memory_id_stored"]]
+        payload = parse_memory_text(stored_text)
+        self.assertIsNotNone(payload)
+        self.assertEqual(payload["solver"], StubProposalSolver.description)
+        self.assertEqual(
+            payload["preconditions"],
+            [p.as_dict() for p in self.npm.preconditions],
+        )
+        track = [
+            args for tool, args in self.transport.calls
+            if tool == "track_token_usage"
+        ]
+        self.assertEqual(track[0]["name"], "nstw-first-measured")
+        self.assertEqual(track[0]["datapack_id"], PROJECT_DATAPACK_ID)
+        self.assertEqual(track[0]["input_tokens"], 111)
+
+    def test_rejected_proposal_is_neither_stored_nor_applied(self):
+        def break_a_precondition(proposal):
+            for precondition in proposal["preconditions"]:
+                if precondition["kind"] == "package_major":
+                    precondition["major"] = 18
+            return proposal
+
+        loop = Loop(
+            self.transport, StubProposalSolver(self.npm, mutate=break_a_precondition)
+        )
+        record = loop.run_encounter(self.npm, "first", "t-prop-bad")
+        self.assertEqual(record["path"], "solve-rejected")
+        self.assertIsNone(record["memory_id_stored"])
+        self.assertIsNone(record["state_after_digest"])
+        self.assertFalse(record["solve_verify"]["passed"])
+        tools = [tool for tool, _ in self.transport.calls]
+        self.assertNotIn("memory_add", tools)

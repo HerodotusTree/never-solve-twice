@@ -9,9 +9,12 @@ Per fixture, in order:
 
 Each encounter files one JSON record under runs/<stamp>/, and the harness
 files a summary with the deltas (baseline against recall; wall-clock
-measured, tokens estimated and labeled). Transport selection is by
-environment: NSTW_TRANSPORT=dev (default; the local vault-backed client)
-or direct (MEKO_API_KEY).
+measured; tokens measured from the provider's usage metadata when the
+solver is the LLM solver, estimated and labeled when it is not).
+Transport selection is by environment: NSTW_TRANSPORT=dev (default; the
+local vault-backed client) or direct (MEKO_API_KEY). Solver selection is
+by environment: NSTW_SOLVER=ollama (the LLM solver; the hearth-01 seat)
+or deterministic (the offline fallback; the default).
 """
 
 from __future__ import annotations
@@ -24,7 +27,7 @@ from pathlib import Path
 from .fixtures import load_fixture_set
 from .loop import Loop
 from .meko import DevClientTransport, DirectHttpTransport
-from .solver import DeterministicSolver
+from .solver import DeterministicSolver, OllamaSolver
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 FIXTURE_DIR = PROJECT_ROOT / "fixtures"
@@ -40,34 +43,64 @@ def _transport(name: str):
     raise ValueError(f"unknown transport {name!r}; expected 'dev' or 'direct'")
 
 
+def _solver(name: str, fixtures):
+    if name == "deterministic":
+        return DeterministicSolver(fixtures)
+    if name == "ollama":
+        return OllamaSolver(
+            endpoint=os.environ.get(
+                "NSTW_OLLAMA_ENDPOINT", "http://127.0.0.1:11434"
+            ),
+            model=os.environ.get("NSTW_OLLAMA_MODEL", "qwen3:4b"),
+        )
+    raise ValueError(
+        f"unknown solver {name!r}; expected 'ollama' or 'deterministic'"
+    )
+
+
 def _run_view(record: dict) -> dict:
     tokens = record.get("tokens") or {}
-    return {
+    label = tokens.get("token_label", "estimated")
+    view = {
         "path": record["path"],
         "wall_clock_seconds": record["wall_clock_seconds"],
-        "tokens_estimated": {
+        "tokens": {
+            "label": label,
             "input": tokens.get("input_tokens"),
             "output": tokens.get("output_tokens"),
-            "total": (tokens.get("input_tokens") or 0) + (tokens.get("output_tokens") or 0),
+            "total": (tokens.get("input_tokens") or 0)
+            + (tokens.get("output_tokens") or 0),
         },
         "errors": record["errors"],
         "gaps": record["gaps"],
     }
+    if label == "estimated":
+        view["tokens_estimated"] = {
+            "input": tokens.get("input_tokens"),
+            "output": tokens.get("output_tokens"),
+            "total": view["tokens"]["total"],
+        }
+    return view
 
 
-def run_harness(transport_name: str = None, out_dir: Path = None) -> dict:
+def run_harness(
+    transport_name: str = None, out_dir: Path = None, solver_name: str = None
+) -> dict:
     transport_name = transport_name or os.environ.get("NSTW_TRANSPORT", "dev")
+    solver_name = solver_name or os.environ.get("NSTW_SOLVER", "deterministic")
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out_dir = out_dir or (RUNS_DIR / stamp)
     out_dir.mkdir(parents=True, exist_ok=True)
     fixtures = load_fixture_set(FIXTURE_DIR)
-    solver = DeterministicSolver(fixtures)
+    solver = _solver(solver_name, fixtures)
     loop = Loop(_transport(transport_name), solver)
     summary = {
         "harness_run": stamp,
         "transport": transport_name,
         "solver": solver.description,
-        "token_label": "estimated",
+        "token_label": "measured"
+        if getattr(solver, "measures_tokens", False)
+        else "estimated",
         "fixtures": {},
     }
     for fixture in fixtures:
@@ -82,18 +115,19 @@ def run_harness(transport_name: str = None, out_dir: Path = None) -> dict:
             views[mode] = _run_view(record)
         baseline = views["baseline"]
         recall = views["recall"]
-        summary["fixtures"][fixture.id] = {
-            **views,
-            "delta": {
-                "wall_clock_seconds_baseline_minus_recall": round(
-                    baseline["wall_clock_seconds"] - recall["wall_clock_seconds"], 3
-                ),
-                "tokens_estimated_baseline_minus_recall": baseline["tokens_estimated"][
-                    "total"
-                ]
-                - recall["tokens_estimated"]["total"],
-            },
+        delta = {
+            "wall_clock_seconds_baseline_minus_recall": round(
+                baseline["wall_clock_seconds"] - recall["wall_clock_seconds"], 3
+            ),
+            "tokens_baseline_minus_recall": baseline["tokens"]["total"]
+            - recall["tokens"]["total"],
+            "token_label": baseline["tokens"]["label"],
         }
+        if baseline["tokens"]["label"] == "estimated":
+            delta["tokens_estimated_baseline_minus_recall"] = delta[
+                "tokens_baseline_minus_recall"
+            ]
+        summary["fixtures"][fixture.id] = {**views, "delta": delta}
         print(
             f"{fixture.id}: first={views['first']['path']} "
             f"baseline={baseline['path']} recall={recall['path']}"
