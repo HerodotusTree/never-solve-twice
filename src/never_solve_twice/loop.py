@@ -49,14 +49,124 @@ STORE_MARKER = "NSTW-PAYLOAD "
 RECALL_SEARCH_LIMIT = 25
 
 
-def build_memory_text(payload: dict) -> str:
-    """A stored fix: one human line, then the structured payload."""
-    fix = payload["fix"]
-    headline = (
-        f"Failure fix: {payload['title']}. Signature: {payload['signature']}. "
-        f"Fix: {fix['summary']}"
+def _describe_precondition(precondition: dict) -> str:
+    """One precondition as a prose fragment.
+
+    A precondition that carries its own "describe" (the fixture form)
+    already reads as prose; one without (an LLM proposal may omit it) is
+    rendered mechanically from its kind and fields -- the same facts the
+    verify step checks, in the words a reader searches with.
+    """
+    if precondition.get("describe"):
+        return str(precondition["describe"])
+    kind = precondition.get("kind")
+    if kind == "package_present":
+        return f"package {precondition['package']} is installed"
+    if kind == "package_major":
+        return (
+            f"package {precondition['package']} is at major version "
+            f"{precondition['major']}"
+        )
+    if kind == "env_present":
+        return f"environment variable {precondition['name']} is set"
+    if kind == "env_absent":
+        return f"environment variable {precondition['name']} is not set"
+    if kind == "env_equals":
+        return (
+            f"environment variable {precondition['name']} equals "
+            f"{precondition['value']}"
+        )
+    if kind == "file_contains":
+        return (
+            f"file {precondition['path']} contains "
+            f"'{precondition['needle']}'"
+        )
+    if kind == "file_equals":
+        return f"file {precondition['path']} has exactly the expected content"
+    if kind == "state_equals":
+        return f"state value {precondition['key']} is {precondition['value']}"
+    return str(kind)
+
+
+def _describe_action(action: dict) -> str:
+    """One fix step as a prose fragment."""
+    change = (
+        action.get("change")
+        or action.get("description")
+        or action.get("detail")
     )
-    return headline + "\n\n" + STORE_MARKER + json.dumps(payload, sort_keys=True)
+    if change:
+        path = action.get("path")
+        return f"in {path}: {change}" if path else str(change)
+    kind = action.get("kind", "step")
+    if action.get("command"):
+        return f"run: {action['command']}"
+    if kind == "env_set" and action.get("name"):
+        text = f"set environment variable {action['name']}"
+        if action.get("value_source"):
+            text += f" (value from {action['value_source']})"
+        return text
+    if kind == "package_change" and action.get("package"):
+        return (
+            f"change package {action['package']} to "
+            f"{action.get('to', 'the required version')}"
+        )
+    fields = [
+        f"{key} {value}" for key, value in action.items() if key != "kind"
+    ]
+    return f"{kind}: " + ", ".join(fields) if fields else str(kind)
+
+
+def build_memory_text(payload: dict) -> str:
+    """A stored fix: a prose record written for retrieval, then the payload.
+
+    The human-facing text is a short prose account in the shape of a
+    filed failure record -- the signature with its exact error strings,
+    the fix in sentences with its concrete steps, and the checks that
+    must hold before the fix applies -- carrying the signature's
+    discriminating terms inside the sentences themselves, because a
+    later failure's search is matched against this text: prose written
+    for the query replays measurably higher than a headline diluted by
+    the payload's JSON (BUILD4 section 4). The structured payload
+    follows the marker unchanged, and the verify step reads only the
+    payload -- what the prose says never changes what the loop trusts.
+    """
+    fix = payload["fix"]
+    lines = [
+        f"Failure record: {payload['fixture_id']} -- a solved failure "
+        "fix, stored so this failure is never solved twice.",
+        "",
+        f"SIGNATURE: {payload['title']} -- the failure presents as: "
+        f"{payload['signature']}.",
+    ]
+    terms = [str(term) for term in payload.get("signature_terms") or []]
+    if terms:
+        lines.append(
+            "It is recognized in the failure text by these markers: "
+            + ", ".join(f"'{term}'" for term in terms)
+            + "."
+        )
+    lines.append("")
+    lines.append(f"FIX: {fix['summary']}")
+    actions = fix.get("actions") or []
+    if actions:
+        lines.append(
+            "Concretely: "
+            + "; ".join(_describe_action(action) for action in actions)
+            + "."
+        )
+    preconditions = payload.get("preconditions") or []
+    if preconditions:
+        lines.append("")
+        lines.append(
+            "CHECKS BEFORE APPLYING: "
+            + "; ".join(
+                f"({index}) {_describe_precondition(precondition)}"
+                for index, precondition in enumerate(preconditions, 1)
+            )
+            + "."
+        )
+    return "\n".join(lines) + "\n\n" + STORE_MARKER + json.dumps(payload, sort_keys=True)
 
 
 def parse_memory_text(text: str):

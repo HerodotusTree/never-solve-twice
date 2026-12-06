@@ -9,7 +9,9 @@ from never_solve_twice.loop import (
     BUILD_AGENT_ID,
     PROJECT_DATAPACK_ID,
     RECALL_SEARCH_LIMIT,
+    STORE_MARKER,
     Loop,
+    build_memory_text,
     parse_memory_text,
 )
 from never_solve_twice.meko.base import MekoToolError
@@ -342,3 +344,62 @@ class ProposalLoopTests(unittest.TestCase):
         self.assertFalse(record["solve_verify"]["passed"])
         tools = [tool for tool, _ in self.transport.calls]
         self.assertNotIn("memory_add", tools)
+
+
+class StoredTextFormatTests(unittest.TestCase):
+    """The stored fix's human-facing text is prose written for retrieval.
+
+    BUILD4 section 4: a headline diluted by the payload JSON replayed at
+    band mid where prose written for the query reached high. The prose
+    now carries the signature, every discriminating term, the fix and
+    its steps, and the checks -- and the payload behind the marker is
+    recovered exactly as before.
+    """
+
+    def setUp(self):
+        fixtures = load_fixture_set(FIXTURE_DIR)
+        self.npm = next(
+            f for f in fixtures if f.id == "npm-eresolve-peer-conflict"
+        )
+        self.payload = self.npm.as_stored_payload()
+        self.text = build_memory_text(self.payload)
+        self.prose, _, _ = self.text.partition(STORE_MARKER)
+
+    def test_prose_carries_signature_terms_and_fix(self):
+        self.assertIn(self.payload["signature"], self.prose)
+        for term in self.payload["signature_terms"]:
+            self.assertIn(term, self.prose)
+        self.assertIn(self.payload["fix"]["summary"], self.prose)
+        self.assertIn("CHECKS BEFORE APPLYING", self.prose)
+        for precondition in self.npm.preconditions:
+            self.assertIn(precondition.describe, self.prose)
+
+    def test_prose_is_not_the_old_headline(self):
+        self.assertFalse(self.text.startswith("Failure fix:"))
+        self.assertTrue(self.text.startswith("Failure record:"))
+
+    def test_payload_round_trips_through_the_prose(self):
+        self.assertEqual(parse_memory_text(self.text), self.payload)
+
+    def test_precondition_without_describe_renders_mechanically(self):
+        payload = {
+            "kind": "failure_fix",
+            "fixture_id": "synthetic",
+            "title": "synthetic failure",
+            "signature": "synthetic signature",
+            "signature_terms": ["synthetic"],
+            "preconditions": [
+                {"kind": "env_absent", "name": "LEGACY_MODE"},
+                {"kind": "package_major", "package": "node", "major": 20},
+            ],
+            "fix": {
+                "summary": "Do the synthetic thing.",
+                "actions": [{"kind": "command", "command": "make synthetic"}],
+                "resulting_state": {},
+            },
+        }
+        text = build_memory_text(payload)
+        self.assertIn("environment variable LEGACY_MODE is not set", text)
+        self.assertIn("package node is at major version 20", text)
+        self.assertIn("run: make synthetic", text)
+        self.assertEqual(parse_memory_text(text), payload)
