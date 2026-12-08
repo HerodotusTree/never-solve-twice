@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import time
 from datetime import datetime, timezone
 
@@ -55,7 +56,15 @@ from .solver import DeterministicSolver
 from .tokens import estimate_exchange
 from .verify import verify_fix
 
-PROJECT_DATAPACK_ID = "bbf2a59e-73fd-411f-8bc4-0d8dab379402"
+# The datapack every scoped call is pinned to. The default is this
+# entry's project datapack. A reader running the loop against their
+# own Meko account sets NSTW_DATAPACK_ID to a datapack their account
+# owns -- the same environment-override convention as NSTW_TRANSPORT,
+# NSTW_SOLVER and NSTW_DEV_CLIENT. Without the override, calls from
+# any other account are scoped to this entry's pack and fail there.
+PROJECT_DATAPACK_ID = os.environ.get(
+    "NSTW_DATAPACK_ID", "bbf2a59e-73fd-411f-8bc4-0d8dab379402"
+)
 BUILD_AGENT_ID = "never_solve_twice"
 STORE_MARKER = "NSTW-PAYLOAD "
 # The pack's conversational trace facts rank in the same memory bucket

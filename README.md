@@ -79,6 +79,17 @@ transports:
   export NSTW_TRANSPORT=direct
   ```
 
+  One more step with your own account: the loop pins every call to
+  one datapack. Set `NSTW_DATAPACK_ID` to the id of a datapack your
+  account owns:
+
+  ```sh
+  export NSTW_DATAPACK_ID=<your datapack id>
+  ```
+
+  Without it, the loop scopes its calls to this entry's project
+  datapack, and calls from any other account fail there.
+
 - **Development transport** (`meko/dev.py`) shells out to a local MCP client
   that holds the credential in a vault, so development runs never place a key
   in the project, its config, or its logs. It is the transport the filed build
@@ -93,18 +104,38 @@ that conversation.
 
 ## Run it
 
+You need a current Python 3 -- developed and verified on 3.12.3;
+the project is standard library only, but no older interpreter was
+available to verify a lower floor. The unit tests run anywhere,
+as-is. The harness talks to Meko, so it needs the transport set
+first: without `NSTW_TRANSPORT` it defaults to the development
+transport, which shells out to a client that exists only on the
+author's machine.
+
 ```sh
 # unit tests
 PYTHONPATH=src python3 -m unittest discover -s tests
+
+# Set up for the harness: your own Meko account, the direct transport
+export MEKO_API_KEY=<your Meko API key>
+export NSTW_TRANSPORT=direct
+export NSTW_DATAPACK_ID=<your datapack id>
 
 # A/B harness over the frozen fixtures (writes records under runs/)
 PYTHONPATH=src python3 -m never_solve_twice.harness
 
 # Solver selection: the LLM solver (a local Ollama seat) ...
 NSTW_SOLVER=ollama PYTHONPATH=src python3 -m never_solve_twice.harness
-# ... or the deterministic offline fallback (the default)
+# ... or the deterministic offline fallback (the default solver)
 NSTW_SOLVER=deterministic PYTHONPATH=src python3 -m never_solve_twice.harness
 ```
+
+The Ollama variant needs a seat running before you start: Ollama
+serving on `http://127.0.0.1:11434` with the `qwen3:4b` model
+pulled. Override either with `NSTW_OLLAMA_ENDPOINT` and
+`NSTW_OLLAMA_MODEL`. With no seat up, the run still completes --
+every LLM solve fails into its run record as unsolved, which is
+easy to mistake for a working run.
 
 ## A note on the numbers
 
