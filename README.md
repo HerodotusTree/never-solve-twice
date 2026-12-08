@@ -36,6 +36,26 @@ live searchable copy of the fix behind every promotion (an anchor), and
 the recall census above reads the promoted store directly. A solved
 failure stays solved -- promotion cannot strand its own fix.
 
+## Results so far
+
+Counted from the run records under `runs/`, as of December 7, 2026:
+
+- **Measured** (LLM solver; counts are the provider's own usage
+  metadata): one full A/B run is on record. A baseline re-solve of the
+  three frozen classes cost 6,739 measured tokens (invoice 3,596;
+  stripe-key 2,156; npm 987), and each class's recorded recall cost 0
+  solver tokens. Cumulative measured tokens saved since the project's
+  first run: **6,739**, across 3 recall encounters. No later run used
+  the LLM solver, so the total has not moved since it was filed.
+- **Estimated** (deterministic solver; counts from the local
+  estimator): 35 recall encounters are on record. Counted the same
+  way, this axis nets negative (-13,038): the estimator prices the
+  loop's own conversation texts, and the recall path converses more
+  than the closed-world solve. No model burns tokens on this path, so
+  no savings figure is quoted from it; it is kept so the offline
+  records stay internally consistent. Measured and estimated counts
+  are never added together.
+
 ## Layout
 
 - `fixtures/` — three frozen failure fixtures, as data. Each carries its
